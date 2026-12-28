@@ -9,7 +9,7 @@
         "HeroSpoompls"
     ],
     "description": "Access multiple containers from a single dialog",
-    "version": "1.2.3",
+    "version": "1.2.4",
     "dependencies": {
         "game": "1.22.0"
     }
