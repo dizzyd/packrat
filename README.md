@@ -15,17 +15,28 @@ What counts as "reachable" depends on where you are standing:
 
 - **Inside an enclosed room**, every container in the room opens, even if a pillar or
   a wall corner is between you and it.
-- **Out in the open**, containers within about 5 blocks open, as long as you can
-  actually see them.
+- **Out in the open**, containers within 5 blocks open, as long as you can actually
+  see them. `.packrat range 12` reaches further, up to 30 blocks.
 
 In either case, containers sealed inside a room you are not standing in are left
 alone, even if you can see and reach them through a doorway. A room's storage
 belongs to whoever is in the room.
 
-Containers locked against you by block reinforcement are skipped.
+Containers locked against you by block reinforcement are skipped, and so are containers
+in a land claim you have no permission to use.
 
 The browser has a search box and a sort dropdown (alphabetical, by category, by
 material, or by spoilage - soonest to spoil first), and shows which slots belong to which container.
+
+### Quick stack
+
+The **Quick stack** button puts away what you are carrying: every stackable item in your
+bags and hotbar goes to a container in the window that **already holds that item**. It tops
+up partial stacks first, then uses free slots in the same container. Items nothing holds
+stay with you, as does whatever does not fit. Where several containers hold the item, the
+insert priority rules below pick between them.
+
+To keep what is on your hotbar out of it, use `.packrat quickstackhotbar off`.
 
 ### Insert priority
 
@@ -83,9 +94,11 @@ Use the token on the left with '.packrat priority set'.
 | `.packrat priority set <types>` | Set the order, highest first, comma or space separated |
 | `.packrat priority reset` | Clear the list and go back to defaults |
 | `.packrat priority types` | List the container types in reach and their tokens |
+| `.packrat range [blocks]` | Show or set how far away containers open when you are not in an enclosed room (1 to 30, default 5) |
+| `.packrat quickstackhotbar [on\|off]` | Show or set whether quick stack takes from your hotbar |
 | `.packratdebug` | Toggle debug logging |
 
-Your priority list is per-player and saved in `ModConfig/packrat-client.json` in your
+These settings are per-player and saved in `ModConfig/packrat-client.json` in your
 Vintage Story data folder.
 
 ### On servers
@@ -98,9 +111,25 @@ reach the same answer.
 
 ### Compatible storage mods
 
-Packrat picks up containers from Sortable Storage, Containers Bundle, Better Crates,
-QP's Storage Controller (including its linked containers) and Primitive Survival's tree
-hollows, alongside all the vanilla ones.
+Packrat picks up containers from Containers Bundle, Better Crates, QP's Storage Controller
+(the containers it is linked to) and Primitive Survival's tree hollows, alongside all the
+vanilla ones. Sortable Storage's button stays on the chest windows you open by hand.
+
+**MoreInventorys** racks, cabinets, drawers, closed crates, baskets and clothing racks open
+too. A rack shows what is inside the chests mounted on it, not the chests themselves. This
+is built on HeroSpoompls' *Packrat + MoreInventorys Compat*, now part of Packrat with the
+author's permission. **Remove that mod if you have it** - while it is installed, Packrat
+leaves MoreInventorys to it. Your outdoor range and quick stack hotbar settings come across
+the first time you play without it. Its sort buttons, its quick stack buttons outside
+Packrat's own window and its Config Lib screen were not carried over, and quick stack no
+longer moves items along to keep an overflowing stack next to its match.
+
+With a MoreInventorys window already open, **R** closes that window. Press it again for the
+browser.
+
+The chests, trunks, crates and cabinets from **Eternal Seraph: Chests** open as well, and so
+do **Advanced Chests**' filter, infinity, shared and sorting chests and its coffin. Eternal
+Seraph's safe and Advanced Chests' void chest are deliberately left out.
 
 A container carrying a **Chisel it Everywhere** overlay opens too, including one set into
 a wall. That mod makes the block it carves over seal the room the way a wall does, which
@@ -146,9 +175,13 @@ cd ../vstestkit
 bash scripts/run.sh ../Packrat/tests --mod ../Packrat/Packrat
 
 # plus the other authors' mods Packrat claims to work with, and both game sides
-cairn-cli sync packratcompat
+bash ../Packrat/tests/fixtures/fetch.sh
 bash scripts/run.sh ../Packrat/tests --mod ../Packrat/Packrat \
-     --mods ~/.cairn/packs/packratcompat/Mods --client
+     --mods $PWD/../Packrat/tests/fixtures/Mods --client
+
+# every supported container again, with the server in a process of its own
+bash scripts/run.sh ../Packrat/tests --mod ../Packrat/Packrat \
+     --mods $PWD/../Packrat/tests/fixtures/Mods --multiplayer --filter RoundTrips
 ```
 
 **Why bother, when the mod compiles.** Almost none of Packrat's risk is in its
@@ -160,8 +193,8 @@ mods by name, every one of which compiles perfectly once the target has moved:
   matches nothing; shift-click routing silently reverts to vanilla.
 - `OnReceivedServerPacket` intercepted **by name and `(int, byte[])`
   signature**, and `OnPlayerRightClick` invoked reflectively.
-- **Six mod container types resolved from string type names.** These are
-  *designed* to fail quietly — Packrat must not hard-depend on six optional
+- **Mod container types resolved from string type names.** These are
+  *designed* to fail quietly — Packrat must not hard-depend on optional
   mods — so a renamed type does not break anything, it just stops being
   supported, and the only sign is a missing line in a log nobody reads.
 
@@ -169,10 +202,13 @@ mods by name, every one of which compiles perfectly once the target has moved:
 |---|---|
 | `PackratIntegration` | the patch targets still exist, all four patches attach, each exactly once, and chests and crates are still the block entity types the scan registry keys on |
 | `PackratModCompat` | each supported mod's container type resolves *and* lands in Packrat's scan registry, checked against the real mods rather than a string comparison |
+| `PackratModRoundTrips` | every container block of every supported mod, in the browser: it opens without its own window, shows the right slots, and an item shift-clicks out and back in with server and client agreeing. Needs `--client` or `--multiplayer`, and the mods |
 | `PackratInsertPriority` | where a shift-click lands — existing stack beats empty, an empty crate ranks last, a mismatched crate is refused outright, block containers outrank a positionless inventory, and no two containers ever score exactly equal |
 | `PackratRooms` | a sealed shell registers as a room with no exits, a container in one preserves food better, and the perish bonus matches the normalised curve exactly |
 | `PackratBrowserLifecycle` | a closed browser is released rather than kept loaded for the session, and one still open when the world is left is dropped without closing — the disconnect crash in issue #6. Needs `--client`, bar the sorted-view check |
 | `PackratDiscovery` | which containers the hotkey opens — in-room, range-limited outdoors, non-storage block entities excluded, and a container sealed in a closet left to that closet. Needs `--client` |
+| `PackratQuickStack` | quick stack tops up, spills into the same container and leaves the rest; the server ignores containers the player has not opened; a sorted grid follows a reorder; nothing in someone else's claim opens (#8). Needs `--client` |
+| `PackratMoreInventorys` | every MoreInventorys container type resolves, scores on the vanilla scale, and works through the browser; the hotkey closes one of its windows before opening the browser; `prmicompat`'s settings are taken over once and saved; Packrat stands down beside it. Needs `--client` and the mod, and one test needs `prmicompat` too |
 | `PackratRuinContainers` | stocked collapsed chests, trunks and aged baskets are found and open through the browser, still refusing insertion; empty ones are skipped while an empty ordinary chest is not, and an emptied collapsed chest still crumbles when the browser closes; loot vessels have no inventory. Needs `--client` |
 | `PackratChiselOverlay` | a container carrying a Chisel it Everywhere overlay is still found — standing in the room, set into its wall, and out in the open — while one sealed in a closet or bricked into rock stays shut. Needs `--client` and the mod |
 
@@ -201,10 +237,14 @@ Two of those are worth knowing about if you change the weighting:
   that only checks "the cellar wins" cannot tell the two formulas apart; one that
   reproduces the curve can.
 
-The compat and chisel suites need the `packratcompat` pack (Primitive Survival,
-QP's Storage Controller and Chisel it Everywhere). Without it each test logs
-"this test proved nothing" and passes, so read the log line rather than the
-green tick.
+The mod suites need the mods `tests/fixtures/fetch.sh` downloads. A test whose mod is
+not loaded is reported as skipped, so a run with all of `tests/fixtures/Mods` skips only the
+one test that needs `prmicompat`.
+The versions are pinned; when one of those mods updates, bump it there and run again.
+
+`fetch.sh` also gets `prmicompat`, the mod the MoreInventorys support came from, into a
+folder of its own. Packrat stands down when it is installed, so run it with
+MoreInventorys alone rather than with the rest.
 
 `PatchesAreRegisteredExactlyOnce` is `[RequiresClient]` on purpose. `Start()`
 runs once per side and in singleplayer both sides resolve the same assembly, so

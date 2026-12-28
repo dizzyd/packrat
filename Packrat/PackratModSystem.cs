@@ -52,6 +52,21 @@ public class ContainerPriorityMessage
     public List<string> Types { get; set; }
 }
 
+/// <summary>
+/// Asks the server to move the player's items onto matching stacks in the containers the
+/// browser has open. Positions are only a request: the server acts on the ones this player
+/// really has open.
+/// </summary>
+[ProtoContract(ImplicitFields = ImplicitFields.AllPublic)]
+public class QuickStackMessage
+{
+    [ProtoMember(1)]
+    public List<BlockPos> Positions { get; set; }
+
+    [ProtoMember(2)]
+    public bool IncludeHotbar { get; set; }
+}
+
 [HarmonyPatch]
 public class PackratModSystem : ModSystem
 {
@@ -87,8 +102,6 @@ public class PackratModSystem : ModSystem
     // NeedsPatch = true if the type has its own OnReceivedServerPacket (not inherited)
     private static readonly (string TypeName, bool NeedsPatch)[] _modContainerTypes =
     {
-        // SortableStorage - has its own OnReceivedServerPacket implementation
-        ("SortableStorage.ModSystem.BESortableOpenableContainer", true),
         // ContainersBundle - extends BlockEntityOpenableContainer, inherits patched method
         ("ContainersBundle.BlockEntityCBContainer", false),
         // BetterCrates - extends BlockEntityContainer, uses direct inventory access like vanilla crates
@@ -99,6 +112,17 @@ public class PackratModSystem : ModSystem
         ("PrimitiveSurvival.ModSystem.BETreeHollowPlaced", false),
         // Primitive Survival - grown tree hollows (extends BlockEntityDisplayCase, direct access like crates)
         ("PrimitiveSurvival.ModSystem.BETreeHollowGrown", false),
+        // Eternal Seraph: Chests - a generic typed container that opens its own window
+        ("EternalSChests.BlockEntityEternalLargeCabinet", true),
+    };
+
+    // Containers that inherit from a supported type but must stay out of the browser
+    private static readonly HashSet<string> _excludedContainerTypes = new()
+    {
+        // Advanced Chests - filling it destroys the oldest items in it
+        "AdvancedChests.BlockEntityVoidContainer",
+        // Eternal Seraph: Chests - opens with a combination, not a right-click
+        "EternalSChests.BlockEntityEternalSafe",
     };
 
     // Cache for Storage Controller's ContainerList property (accessed via reflection)
@@ -113,32 +137,29 @@ public class PackratModSystem : ModSystem
 
         // Initialize container type registry
         InitializeContainerTypeRegistry();
+        MoreInventorysCompat.Register(api, _storageContainerTypes);
 
-        if (!Harmony.HasAnyPatches(Mod.Info.ModID))
-        {
-            _harmony = new Harmony(Mod.Info.ModID);
-            _harmony.PatchAll();
+        _harmony = new Harmony(Mod.Info.ModID);
+        if (!Harmony.HasAnyPatches(Mod.Info.ModID)) _harmony.PatchAll();
 
-            // Apply dynamic patches for container types that need OnReceivedServerPacket interception
-            ApplyContainerPatches();
-        }
+        // Apply dynamic patches for container types that need OnReceivedServerPacket interception
+        ApplyContainerPatches();
 
         // Register network channel and also register our messages
         api.Network
             .RegisterChannel(Mod.Info.ModID)
             .RegisterMessageType(typeof(OpenManyMessage))
             .RegisterMessageType(typeof(OpenManyConfirmMessage))
-            .RegisterMessageType(typeof(ContainerPriorityMessage));
+            .RegisterMessageType(typeof(ContainerPriorityMessage))
+            .RegisterMessageType(typeof(QuickStackMessage));
     }
 
     /// <summary>
-    /// Initialize the registry of storage container types and types to patch.
+    /// Initialize the registry of storage container types and types to patch. Runs once per
+    /// side and again for every world, since the next world may bring mods the last one lacked.
     /// </summary>
     private void InitializeContainerTypeRegistry()
     {
-        // Only initialize once
-        if (_storageContainerTypes.Count > 0) return;
-
         // Vanilla storage container types to scan for
         // Note: BlockEntityOpenableContainer is NOT included (too broad - includes firepits)
         _storageContainerTypes.Add(typeof(BlockEntityCrate));
@@ -154,9 +175,8 @@ public class PackratModSystem : ModSystem
         foreach (var (typeName, needsPatch) in _modContainerTypes)
         {
             var type = AccessTools.TypeByName(typeName);
-            if (type != null)
+            if (type != null && _storageContainerTypes.Add(type))
             {
-                _storageContainerTypes.Add(type);
                 if (needsPatch)
                 {
                     _typesToPatch.Add(type);
@@ -178,6 +198,8 @@ public class PackratModSystem : ModSystem
         var checkType = be.GetType();
         while (checkType != null && checkType != typeof(object))
         {
+            if (_excludedContainerTypes.Contains(checkType.FullName))
+                return false;
             if (_storageContainerTypes.Contains(checkType))
                 return true;
             checkType = checkType.BaseType;
@@ -205,6 +227,9 @@ public class PackratModSystem : ModSystem
 
             if (targetMethod == null) continue;
 
+            // Patches outlive the world too, and a second one would run the prefix twice
+            if (Harmony.GetPatchInfo(targetMethod)?.Prefixes.Any(p => p.PatchMethod == prefixMethod) == true) continue;
+
             _harmony.Patch(targetMethod, prefix: new HarmonyMethod(prefixMethod));
             _api.Logger.Debug($"[PackRat] Patched {containerType.Name}.OnReceivedServerPacket");
         }
@@ -217,10 +242,7 @@ public class PackratModSystem : ModSystem
         _clientApi = api;
         api.Event.LeaveWorld += EndClientSession;
 
-        // Load client config
-        _config = api.LoadModConfig<PackratConfig>($"{ModId}-client.json") ?? new PackratConfig();
-        // Normalise on load so a hand-edited config resolves identically here and on the server
-        _config.ContainerPriority = NormalizePriority(_config.ContainerPriority);
+        LoadConfig(api);
 
         _roomSystem = api.ModLoader.GetModSystem<RoomRegistry>();
         _reinforcementSystem = api.ModLoader.GetModSystem<ModSystemBlockReinforcement>();
@@ -264,6 +286,16 @@ public class PackratModSystem : ModSystem
                     .WithDescription("List the container types within reach, with the token to use")
                     .HandleWith(_ => ShowContainerTypes())
                 .EndSubCommand()
+            .EndSubCommand()
+            .BeginSubCommand("range")
+                .WithDescription("How many blocks away containers are opened from when you are not in an enclosed room")
+                .WithArgs(parsers.OptionalInt("blocks"))
+                .HandleWith(SetOutdoorRange)
+            .EndSubCommand()
+            .BeginSubCommand("quickstackhotbar")
+                .WithDescription("Whether quick stack takes items from your hotbar as well as your bags")
+                .WithArgs(parsers.OptionalBool("on"))
+                .HandleWith(SetQuickStackHotbar)
             .EndSubCommand();
 
         // Register debug toggle command
@@ -418,7 +450,7 @@ public class PackratModSystem : ModSystem
     private static void OnContainerPriorityChanged(List<string> newPriority)
     {
         _config.ContainerPriority = NormalizePriority(newPriority);
-        _clientApi?.StoreModConfig(_config, $"{ModId}-client.json");
+        SaveConfig();
         SendContainerPriority();
     }
 
@@ -428,7 +460,60 @@ public class PackratModSystem : ModSystem
     private static void OnSortModeChanged(SortMode newMode)
     {
         _config.SortMode = newMode;
-        _clientApi?.StoreModConfig(_config, $"{ModId}-client.json");
+        SaveConfig();
+    }
+
+    private static void LoadConfig(ICoreClientAPI api)
+    {
+        _config = api.LoadModConfig<PackratConfig>($"{ModId}-client.json") ?? new PackratConfig();
+        // Normalise on load so a hand-edited config resolves identically here and on the server
+        _config.ContainerPriority = NormalizePriority(_config.ContainerPriority);
+        bool imported = MoreInventorysCompat.ImportSettings(api, _config);
+        _config.OutdoorRange = ClampOutdoorRange(_config.OutdoorRange);
+        if (imported) SaveConfig();
+    }
+
+    private static void SaveConfig() => _clientApi?.StoreModConfig(_config, $"{ModId}-client.json");
+
+    private static int ClampOutdoorRange(int blocks) =>
+        GameMath.Clamp(blocks, PackratConfig.MinOutdoorRange, PackratConfig.MaxOutdoorRange);
+
+    private static TextCommandResult SetOutdoorRange(TextCommandCallingArgs args)
+    {
+        if (!args.Parsers[0].IsMissing)
+        {
+            _config.OutdoorRange = ClampOutdoorRange((int)args[0]);
+            SaveConfig();
+        }
+
+        return TextCommandResult.Success(
+            $"Outside an enclosed room, containers within {_config.OutdoorRange} blocks are opened " +
+            $"({PackratConfig.MinOutdoorRange} to {PackratConfig.MaxOutdoorRange}).");
+    }
+
+    private static TextCommandResult SetQuickStackHotbar(TextCommandCallingArgs args)
+    {
+        if (!args.Parsers[0].IsMissing)
+        {
+            _config.QuickStackHotbar = (bool)args[0];
+            SaveConfig();
+        }
+
+        return TextCommandResult.Success(_config.QuickStackHotbar
+            ? "Quick stack takes items from your hotbar and your bags."
+            : "Quick stack takes items from your bags only.");
+    }
+
+    /// <summary>
+    /// Ask the server to quick stack into the given containers.
+    /// </summary>
+    private static void RequestQuickStack(IEnumerable<BlockEntityContainer> containers)
+    {
+        _clientApi?.Network.GetChannel(ModId).SendPacket(new QuickStackMessage
+        {
+            Positions = containers.Select(c => c.Pos).ToList(),
+            IncludeHotbar = _config.QuickStackHotbar
+        });
     }
 
 
@@ -445,7 +530,8 @@ public class PackratModSystem : ModSystem
         api.Network
             .GetChannel(Mod.Info.ModID)
             .SetMessageHandler<OpenManyMessage>(HandleOpenManyRequest)
-            .SetMessageHandler<ContainerPriorityMessage>(HandleContainerPriority);
+            .SetMessageHandler<ContainerPriorityMessage>(HandleContainerPriority)
+            .SetMessageHandler<QuickStackMessage>(HandleQuickStack);
 
         api.Event.PlayerDisconnect += leavingPlayer => _serverPriorities.Remove(leavingPlayer.PlayerUID);
     }
@@ -475,6 +561,33 @@ public class PackratModSystem : ModSystem
             _api?.Logger.Debug($"[PackRat] [Server] container priority for {sender.PlayerName}: {string.Join(", ", cleaned)}");
     }
 
+    /// <summary>
+    /// Whether the player may open the container at a position. Opening an inventory directly
+    /// skips the checks a right-click goes through, so both of them are repeated here.
+    ///
+    /// Asks the server's world by name: in singleplayer _api is the client's, which knows the
+    /// claims but not the CanUseBlock handlers other mods add on the server.
+    /// </summary>
+    private bool MayOpen(IPlayer player, BlockPos pos) =>
+        _reinforcementSystem?.IsLockedForInteract(pos, player) != true &&
+        _serverApi.World.Claims.TestAccess(player, pos, EnumBlockAccessFlags.Use) == EnumWorldAccessResponse.Granted;
+
+    private void HandleQuickStack(IServerPlayer sender, QuickStackMessage msg)
+    {
+        if (msg?.Positions == null) return;
+
+        // Having the inventory open is the proof that MayOpen passed
+        var targets = msg.Positions
+            .Select(pos => _serverApi.World.BlockAccessor.GetBlockEntity(pos))
+            .OfType<BlockEntityContainer>()
+            .Where(container => IsStorageContainer(container) && container.Inventory?.HasOpened(sender) == true);
+
+        int moved = QuickStacker.Run(sender, targets, msg.IncludeHotbar);
+
+        if (_debugLogging)
+            _serverApi.Logger.Debug($"[PackRat] [Server] quick stacked {moved} items for {sender.PlayerName}");
+    }
+
     private void HandleOpenManyRequest(IServerPlayer sender, OpenManyMessage msg)
     {
         int crateCount = 0;
@@ -486,7 +599,7 @@ public class PackratModSystem : ModSystem
             if (be is not BlockEntityContainer container) continue;
 
             // Check if player has permission to access this container
-            if (_reinforcementSystem?.IsLockedForInteract(pos, sender) == true)
+            if (!MayOpen(sender, pos))
             {
                 skippedPositions ??= new List<BlockPos>();
                 skippedPositions.Add(pos);
@@ -528,6 +641,9 @@ public class PackratModSystem : ModSystem
         // Check by inventory ID prefix
         var invId = container.Inventory?.InventoryID;
         if (invId?.StartsWith("crate-") == true || invId?.StartsWith("bettercrate-") == true)
+            return true;
+
+        if (MoreInventorysCompat.IsContainer(container))
             return true;
 
         // Check by type hierarchy - BlockEntityDisplayCase and its subclasses use direct access
@@ -612,8 +728,8 @@ public class PackratModSystem : ModSystem
                 if (GetStorageControllerLinkedContainers(linkedContainer) != null)
                     continue;
 
-                // Check reinforcement
-                if (_reinforcementSystem?.IsLockedForInteract(pos, player) != true)
+                // Check reinforcement, and that there is something to show
+                if (_reinforcementSystem?.IsLockedForInteract(pos, player) != true && IsWorthOpening(linkedContainer))
                 {
                     containers.Add(linkedContainer);
                     existingPositions.Add(pos);
@@ -837,6 +953,27 @@ public class PackratModSystem : ModSystem
     }
 
     /// <summary>
+    /// Whether the browser would have anything to show for a container it can open.
+    /// </summary>
+    private static bool IsWorthOpening(BlockEntityContainer container)
+    {
+        // Skip empty retrieveOnly containers - looted ruin chests, trunks and baskets.
+        // Vanilla turns an emptied collapsed one into rubble when its inventory
+        // closes, so opening them would crumble every one in range as the browser
+        // shut. (Before 1.22 they also refused to open, which hung the browser.)
+        if (container is BlockEntityGenericTypedContainer { retrieveOnly: true } typed && typed.Inventory.Empty)
+        {
+            if (_debugLogging)
+                _api.Logger.Debug($"[PackRat] Skipping empty retrieveOnly container at {container.Pos}");
+            return false;
+        }
+
+        // A rack with nothing mounted on it has no storage slots, and neither has Advanced
+        // Chests' coffin until someone dies
+        return container.Inventory.Count > MoreInventorysCompat.FirstStorageSlot(container.Inventory);
+    }
+
+    /// <summary>
     /// Find every storage container the player can currently reach and is allowed to open,
     /// using the same room/line-of-sight/reinforcement rules the browser itself uses.
     ///
@@ -862,6 +999,7 @@ public class PackratModSystem : ModSystem
         // when in crowded spaces - we are checking visibility to the center of the block,
         // so if the center of the block is just slightly out of view, it will not open it.
         var strictCheck = true;
+        var outdoorRange = _config.OutdoorRange;
         var room = _roomSystem.GetRoomForPosition(player.Entity.Pos.AsBlockPos);
         if (room is { ExitCount: 0 })
         {
@@ -878,10 +1016,10 @@ public class PackratModSystem : ModSystem
         }
         else
         {
-            // Not in an enclosed room; use a ranged scan
-            // Cap to 6 blocks since we reject anything > 5.1 blocks away anyway
-            startPos = (eyePos - 6).AsBlockPos;
-            endPos = (eyePos + 6).AsBlockPos;
+            // Not in an enclosed room; use a ranged scan, just wide enough to reach every
+            // block the distance check below accepts
+            startPos = (eyePos - (outdoorRange + 1)).AsBlockPos;
+            endPos = (eyePos + (outdoorRange + 1)).AsBlockPos;
         }
 
         // Only scan from player's feet level and up (allow one block below for chests player stands on)
@@ -917,7 +1055,7 @@ public class PackratModSystem : ModSystem
             // When using ranged scan, don't bother with any containers that are out of reach or that the player
             // can't see directly
             var blockCenter = new Vec3d(x + 0.5, y + 0.5, z + 0.5);
-            if (strictCheck && player.Entity.Pos.DistanceTo(blockCenter) > 5.1) return;
+            if (strictCheck && player.Entity.Pos.DistanceTo(blockCenter) > outdoorRange + 0.1) return;
 
             // A container sealed inside a room belongs to that room, not to whoever can see
             // into it. Without this, standing outside an enclosed cellar and looking through
@@ -967,20 +1105,7 @@ public class PackratModSystem : ModSystem
             bool isLocked = _reinforcementSystem?.IsLockedForInteract(blockPos, player) == true;
             if (!isLocked)
             {
-                // Skip empty retrieveOnly containers - looted ruin chests, trunks and baskets.
-                // Vanilla turns an emptied collapsed one into rubble when its inventory
-                // closes, so opening them would crumble every one in range as the browser
-                // shut. (Before 1.22 they also refused to open, which hung the browser.)
-                if (container is BlockEntityGenericTypedContainer typed &&
-                    typed.retrieveOnly &&
-                    typed.Inventory.Empty)
-                {
-                    if (_debugLogging)
-                        _api.Logger.Debug($"[PackRat] Skipping empty retrieveOnly container at {blockPos}");
-                    return; // Skip this container
-                }
-
-                chests.Add(container);
+                if (IsWorthOpening(container)) chests.Add(container);
             }
         });
 
@@ -1011,6 +1136,9 @@ public class PackratModSystem : ModSystem
             _browserDialog = null;
             return true;
         }
+
+        // With a MoreInventorys window up, this press closes it and the next opens the browser
+        if (MoreInventorysCompat.CloseOwnWindows(_clientApi)) return true;
 
         var chests = ScanAccessibleContainers(player);
 
@@ -1112,7 +1240,9 @@ public class PackratModSystem : ModSystem
 
             bool isCrate = IsCrate(container);
             bool isDirect = IsDirectAccessContainer(container);
-            composite.AddInventory(container.Inventory, isCrate);
+            composite.AddInventory(container.Inventory, isCrate,
+                MoreInventorysCompat.FirstStorageSlot(container.Inventory),
+                MoreInventorysCompat.PlacementRuleFor(container));
 
             // Make sure direct access inventories are opened on the client
             // (Chests are opened via the Harmony patch, but direct access containers bypass that)
@@ -1135,7 +1265,7 @@ public class PackratModSystem : ModSystem
         sortedView.SortMode = _config?.SortMode ?? SortMode.None;
 
         // Create and show the browser dialog
-        _browserDialog = new GuiDialogStorageBrowser(_clientApi, sortedView, _openedContainers, OnSortModeChanged);
+        _browserDialog = new GuiDialogStorageBrowser(_clientApi, sortedView, _openedContainers, OnSortModeChanged, RequestQuickStack);
         _browserDialog.TryOpen();
         ResetBrowseMode();
     }
@@ -1155,11 +1285,11 @@ public class PackratModSystem : ModSystem
     private static bool HandleServerPacket(int packetid, byte[] data, InventoryBase inventory, BlockPos pos)
     {
         // Only suppress OpenInventory packets when in browse mode
-        // EnumBlockContainerPacketId.OpenInventory = 5000, used by vanilla, SortableStorage, and ContainersBundle
+        // EnumBlockContainerPacketId.OpenInventory = 5000, used by vanilla and ContainersBundle
         if (!_browseMode || packetid != (int)EnumBlockContainerPacketId.OpenInventory)
             return true;
 
-        // Process the inventory data (format is compatible between vanilla and SortableStorage)
+        // Process the inventory data
         var blockContainer = BlockEntityContainerOpen.FromBytes(data);
         inventory.FromTreeAttributes(blockContainer.Tree);
         inventory.ResolveBlocksOrItems();
@@ -1516,18 +1646,6 @@ public class PackratModSystem : ModSystem
     ///
     /// The offset is derived from block position alone, so both sides compute the same value,
     /// and is far smaller than any real weight difference.
-    ///
-    /// This matters because the destination of a shift-click is never transmitted -
-    /// Packet_ActivateInventorySlot carries only the clicked source slot, and the server
-    /// re-derives the destination by running the same weighting itself. PlayerInventoryManager
-    /// picks the best slot with a strictly-greater comparison over an insertion-ordered
-    /// dictionary, so a tie resolves to whichever inventory was opened last - an order the
-    /// client and server do not reliably share, since openable containers are opened via an
-    /// async OnPlayerRightClick round-trip. A tie would therefore let the two sides choose
-    /// different containers.
-    ///
-    /// The offset is derived from block position alone, so both sides compute the same value,
-    /// and is far smaller than any real weight difference.
     /// </summary>
     [HarmonyPostfix]
     [HarmonyPatch(typeof(InventoryBase), nameof(InventoryBase.GetBestSuitedSlot),
@@ -1535,6 +1653,9 @@ public class PackratModSystem : ModSystem
     public static void GetBestSuitedSlot_ContainerPreference(ItemSlot sourceSlot, ItemStackMoveOperation op, List<ItemSlot> skipSlots,
         InventoryBase __instance, ref WeightedSlot __result)
     {
+        if (__result.slot == null) return;
+
+        MoreInventorysCompat.AdjustSuitability(sourceSlot, __instance, skipSlots, ref __result);
         if (__result.slot == null) return;
 
         // Player inventories have no position - they get neither the lift nor a tiebreak

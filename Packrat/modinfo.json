@@ -5,6 +5,9 @@
     "authors": [
         "dizzyd"
     ],
+    "contributors": [
+        "HeroSpoompls"
+    ],
     "description": "Access multiple containers from a single dialog",
     "version": "1.2.3",
     "dependencies": {

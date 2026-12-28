@@ -26,6 +26,7 @@ public class GuiDialogStorageBrowser : GuiDialog
     private readonly List<BlockEntityContainer> _containers;
     private readonly ICoreClientAPI _capi;
     private readonly Action<SortMode> _onSortModeChanged;
+    private readonly Action<IEnumerable<BlockEntityContainer>> _onQuickStack;
     private bool _disposed;
 
     private const int Cols = 10;
@@ -43,8 +44,10 @@ public class GuiDialogStorageBrowser : GuiDialog
     // Flag to suppress key press after focusing search
     private bool _suppressNextKeyPress;
 
-    // Track slot count for dynamic recomposition
-    private int _lastSlotCount;
+    // The slots the grid was composed with. The grid holds on to these objects, so it has to
+    // be recomposed whenever the view would hand out different ones: the count changed, a
+    // sorted view reordered itself, or a container replaced its slots on a server update.
+    private readonly List<ItemSlot> _composedSlots = new();
 
     // Saved scroll position for preserving across recomposes
     private float _savedScrollPosition;
@@ -72,13 +75,15 @@ public class GuiDialogStorageBrowser : GuiDialog
         ICoreClientAPI capi,
         SortedInventoryView sortedInventory,
         List<BlockEntityContainer> containers,
-        Action<SortMode> onSortModeChanged = null)
+        Action<SortMode> onSortModeChanged = null,
+        Action<IEnumerable<BlockEntityContainer>> onQuickStack = null)
         : base(capi)
     {
         _capi = capi;
         _sortedInventory = sortedInventory;
         _containers = containers;
         _onSortModeChanged = onSortModeChanged;
+        _onQuickStack = onQuickStack;
 
         // Make dialog movable by default (set initial position if none stored)
         if (_capi.Gui.GetDialogPosition(DialogName) == null)
@@ -125,7 +130,8 @@ public class GuiDialogStorageBrowser : GuiDialog
         double controlRowHeight = 30;
         double gridWidth = (slotSize + pad) * Cols;
         double dropdownWidth = 90;
-        double searchBoxWidth = gridWidth + 12 - dropdownWidth - 8; // Leave room for dropdown
+        double quickStackWidth = 100;
+        double searchBoxWidth = gridWidth + 12 - dropdownWidth - quickStackWidth - 16; // Leave room for dropdown and button
 
         // Background bounds - child elements will be positioned relative to this
         ElementBounds bgBounds = ElementBounds.Fill.WithFixedPadding(elemToDlgPad);
@@ -139,6 +145,9 @@ public class GuiDialogStorageBrowser : GuiDialog
 
         // Sort dropdown bounds - to the right of search box
         ElementBounds sortDropdownBounds = ElementBounds.Fixed(searchBoxWidth + 8, titleBarHeight, dropdownWidth, controlRowHeight);
+
+        // Quick stack button bounds - to the right of the sort dropdown
+        ElementBounds quickStackBounds = ElementBounds.Fixed(searchBoxWidth + dropdownWidth + 16, titleBarHeight, quickStackWidth, controlRowHeight);
 
         // Slot grid bounds - positioned below search box
         ElementBounds slotGridBounds = ElementStdBounds.SlotGrid(EnumDialogArea.None, pad, titleBarHeight + controlRowHeight + 8 + pad, Cols, visibleRows);
@@ -164,6 +173,8 @@ public class GuiDialogStorageBrowser : GuiDialog
             .BeginChildElements(bgBounds)
                 .AddTextInput(searchBounds, OnSearchTextChanged, CairoFont.WhiteSmallText(), "searchbox")
                 .AddDropDown(SortModeNames, SortModeNames, (int)_sortedInventory.SortMode, OnSortModeSelected, sortDropdownBounds, "sortdropdown")
+                .AddSmallButton(Lang.Get($"{PackratModSystem.ModId}:quickstack"), OnQuickStackClicked, quickStackBounds, EnumButtonStyle.Small, "quickstack")
+                .AddAutoSizeHoverText(Lang.Get($"{PackratModSystem.ModId}:quickstack-tooltip"), CairoFont.WhiteSmallText(), 250, quickStackBounds.FlatCopy())
                 .AddInset(insetBounds);
 
         if (needsScrollbar)
@@ -219,8 +230,28 @@ public class GuiDialogStorageBrowser : GuiDialog
             SingleComposer.UnfocusOwnElements();
         }
 
-        // Track slot count for dynamic recomposition
-        _lastSlotCount = totalSlots;
+        _composedSlots.Clear();
+        for (int i = 0; i < totalSlots; i++)
+            _composedSlots.Add(_sortedInventory[i]);
+    }
+
+    private bool SlotsChangedSinceCompose()
+    {
+        int count = _sortedInventory.Count;
+        if (count != _composedSlots.Count) return true;
+
+        for (int i = 0; i < count; i++)
+        {
+            if (!ReferenceEquals(_sortedInventory[i], _composedSlots[i])) return true;
+        }
+
+        return false;
+    }
+
+    private bool OnQuickStackClicked()
+    {
+        _onQuickStack?.Invoke(_containers);
+        return true;
     }
 
     private void OnSortModeSelected(string code, bool selected)
@@ -510,9 +541,7 @@ public class GuiDialogStorageBrowser : GuiDialog
     {
         base.OnRenderGUI(deltaTime);
 
-        // Check if slot count changed and recompose if needed
-        int currentCount = _sortedInventory.Count;
-        if (currentCount != _lastSlotCount)
+        if (SlotsChangedSinceCompose())
         {
             // Save scroll position and search focus before recomposing
             var scrollbar = SingleComposer?.GetScrollbar("scrollbar");

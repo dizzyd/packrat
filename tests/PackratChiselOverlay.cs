@@ -27,13 +27,7 @@ namespace Packrat.Tests
     /// Packrat's rule that a container sealed in a room belongs to that room then threw
     /// the chest away, and the browser skipped it.
     ///
-    /// Run with the mod loaded for any of this to mean anything:
-    ///
-    ///     cairn-cli sync packratcompat
-    ///     run.sh ../Packrat/tests --mod ../Packrat/Packrat \
-    ///         --mods ~/.cairn/packs/packratcompat/Mods --client
-    ///
-    /// Without it each test logs and returns.
+    /// Skipped without the mod loaded: see tests/fixtures/fetch.sh.
     /// </summary>
     public class PackratChiselOverlay
     {
@@ -65,7 +59,7 @@ namespace Packrat.Tests
         [VsTest(TimeoutMs = 120000), RequiresClient]
         public async Task AnOverlaidChestInTheRoomIsStillFound()
         {
-            if (!Loaded()) return;
+            Require();
 
             await BuildShell(ShellMin, ShellMax, gap: null);
             World.SetBlock(Chest, InsideChest);
@@ -88,7 +82,7 @@ namespace Packrat.Tests
         [VsTest(TimeoutMs = 120000), RequiresClient]
         public async Task AnOverlaidChestSetIntoTheRoomWallIsStillFound()
         {
-            if (!Loaded()) return;
+            Require();
 
             // The overlay's own headline feature: a chest set into the wall leaks the
             // room open, and carving over it seals it again. That puts the chest in the
@@ -120,7 +114,7 @@ namespace Packrat.Tests
         [VsTest(TimeoutMs = 120000), RequiresClient]
         public async Task AnOverlaidChestOutInTheOpenIsStillFound()
         {
-            if (!Loaded()) return;
+            Require();
 
             World.SetBlock(Chest, OutsideChest);
             await Ticks(10);
@@ -141,7 +135,7 @@ namespace Packrat.Tests
         [VsTest(TimeoutMs = 120000), RequiresClient]
         public async Task AnOverlaidChestSealedInAClosetIsStillLeftAlone()
         {
-            if (!Loaded()) return;
+            Require();
 
             // The exemption must be for a container that seals *itself*, not a blanket
             // pass on the room rule. A chest shut in a closet is still the closet's,
@@ -169,7 +163,7 @@ namespace Packrat.Tests
         [VsTest(TimeoutMs = 120000), RequiresClient]
         public async Task AChestBrickedIntoSolidRockIsStillLeftAlone()
         {
-            if (!Loaded()) return;
+            Require();
 
             // The same self-sealing shape the overlay produces, reached without it: a
             // chest encased in stone resolves to a room that is only itself. It has to
@@ -193,13 +187,9 @@ namespace Packrat.Tests
 
         // ---------- helpers ----------
 
-        static bool Loaded()
+        static void Require()
         {
-            if (Sapi.ModLoader.IsModEnabled(ModId)) return true;
-
-            Log($"{ModId} is not loaded - rerun with --mods ~/.cairn/packs/packratcompat/Mods. " +
-                "This test proved nothing.");
-            return false;
+            if (!Sapi.ModLoader.IsModEnabled(ModId)) Skip($"{ModId} is not loaded");
         }
 
         /// <summary>

@@ -2,5 +2,7 @@
     "packrat:openall": "[PackRat] Open All Containers",
     "packrat:browser-title": "Storage Browser",
     "packrat:browser-status": "{0} containers, {1} slots",
-    "packrat:search-placeholder": "Search items..."
+    "packrat:search-placeholder": "Search items...",
+    "packrat:quickstack": "Quick stack",
+    "packrat:quickstack-tooltip": "Move items you are carrying onto matching stacks in these containers"
 }

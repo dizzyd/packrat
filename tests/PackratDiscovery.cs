@@ -155,6 +155,31 @@ namespace Packrat.Tests
         }
 
         [VsTest(TimeoutMs = 120000), RequiresClient]
+        public async Task TheOutdoorRangeIsConfigurable()
+        {
+            var far = P(12, 1, 2);      // ten blocks from the stand
+            World.SetBlock(Chest, far);
+            await Ticks(10);
+            await Player.Teleport(OutsideStand);
+            await Ticks(10);
+
+            var config = (PackratConfig)typeof(PackratModSystem)
+                .GetField("_config", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            int before = config.OutdoorRange;
+            try
+            {
+                config.OutdoorRange = 11;
+                Assert.True((await Scan()).Contains(far), "within a range of 11");
+                config.OutdoorRange = 9;
+                Assert.False((await Scan()).Contains(far), "beyond a range of 9");
+            }
+            finally
+            {
+                config.OutdoorRange = before;
+            }
+        }
+
+        [VsTest(TimeoutMs = 120000), RequiresClient]
         public async Task NonStorageBlockEntitiesAreNeverOpened()
         {
             // The registry deliberately excludes BlockEntityOpenableContainer as a

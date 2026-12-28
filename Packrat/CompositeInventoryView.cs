@@ -24,6 +24,9 @@ public class CompositeInventoryView : InventoryBase
     // Track which inventories are crates (have special item type restrictions)
     private readonly HashSet<InventoryBase> _crateInventories = new();
 
+    // Inventories that restrict what each slot may hold, checked before a click places anything
+    private readonly Dictionary<InventoryBase, System.Func<int, ItemStack, bool>> _placementRules = new();
+
     // Dummy slot to return for out-of-bounds access (VS GUI expects non-null slots)
     private readonly DummySlot _emptySlot = new(null);
 
@@ -47,7 +50,10 @@ public class CompositeInventoryView : InventoryBase
     /// </summary>
     /// <param name="inv">The inventory to add</param>
     /// <param name="isCrate">If true, this inventory has crate-style item type restrictions</param>
-    public void AddInventory(InventoryBase inv, bool isCrate = false)
+    /// <param name="firstSlot">First slot to show, for inventories whose leading slots are not storage</param>
+    /// <param name="canPlace">Given a slot of the inventory and a stack, whether the stack may go there</param>
+    public void AddInventory(InventoryBase inv, bool isCrate = false, int firstSlot = 0,
+        System.Func<int, ItemStack, bool> canPlace = null)
     {
         if (_sourceInventories.Contains(inv)) return;
 
@@ -57,11 +63,15 @@ public class CompositeInventoryView : InventoryBase
         {
             _crateInventories.Add(inv);
         }
-        for (int i = 0; i < inv.Count; i++)
+        if (canPlace != null)
+        {
+            _placementRules.Add(inv, canPlace);
+        }
+        for (int i = firstSlot; i < inv.Count; i++)
         {
             _slotMap.Add((inv, i));
         }
-        _containerBoundaries.Add((startIndex, inv.Count));
+        _containerBoundaries.Add((startIndex, _slotMap.Count - startIndex));
     }
 
     /// <summary>
@@ -73,6 +83,7 @@ public class CompositeInventoryView : InventoryBase
         _slotMap.Clear();
         _containerBoundaries.Clear();
         _crateInventories.Clear();
+        _placementRules.Clear();
     }
 
     /// <summary>
@@ -128,7 +139,8 @@ public class CompositeInventoryView : InventoryBase
             if (slotId < 0 || slotId >= _slotMap.Count)
                 return _emptySlot; // Return empty slot instead of null (VS GUI expects non-null)
             var (inv, realSlot) = _slotMap[slotId];
-            return inv[realSlot];
+            // A rack loses slots when someone unmounts a container from it
+            return realSlot < inv.Count ? inv[realSlot] : _emptySlot;
         }
         set
         {
@@ -168,6 +180,7 @@ public class CompositeInventoryView : InventoryBase
         if (slotId < 0 || slotId >= _slotMap.Count) return null;
 
         var (realInv, realSlotId) = _slotMap[slotId];
+        if (realSlotId >= realInv.Count) return null;
 
         // Check crate restrictions before allowing placement
         if (_crateInventories.Contains(realInv) && sourceSlot?.Itemstack != null)
@@ -176,6 +189,14 @@ public class CompositeInventoryView : InventoryBase
             {
                 return null;  // Block the operation - item type doesn't match crate contents
             }
+        }
+
+        // A shift-click only ever takes out of the slot, whatever is on the cursor
+        if (!op.ShiftDown && sourceSlot?.Itemstack != null &&
+            _placementRules.TryGetValue(realInv, out var canPlace) &&
+            !canPlace(realSlotId, sourceSlot.Itemstack))
+        {
+            return null;
         }
 
         return realInv.ActivateSlot(realSlotId, sourceSlot, ref op);

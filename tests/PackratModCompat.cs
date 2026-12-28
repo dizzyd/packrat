@@ -11,31 +11,36 @@ using static VsTestkit.Testing.Vs;
 namespace Packrat.Tests
 {
     /// <summary>
-    /// Packrat's support for other storage mods, which is six type names in a string
+    /// Packrat's support for other storage mods, which is a few type names in a string
     /// array resolved with AccessTools.TypeByName.
     ///
     /// Every one of them is a silent failure by design: a mod that renames or moves
     /// its block entity does not break Packrat, it just stops being supported, and
     /// the only sign is a missing Notification line in a log nobody reads. That
-    /// tradeoff is right - Packrat must not hard-depend on six optional mods - but it
+    /// tradeoff is right - Packrat must not hard-depend on optional mods - but it
     /// means nothing tells you when a lookup goes stale except a test that loads the
     /// mod and checks.
     ///
-    /// Run with the compat pack for these to mean anything:
-    ///
-    ///     cairn-cli sync packratcompat
-    ///     run.sh ../Packrat/tests --mod ../Packrat/Packrat \
-    ///         --mods ~/.cairn/packs/packratcompat/Mods
-    ///
-    /// Without it each one logs and returns, so read the log line rather than the
-    /// green tick.
+    /// Only the lookups are here; PackratModRoundTrips uses the containers. Each test is
+    /// skipped when its mod is not loaded: see tests/fixtures/fetch.sh.
     /// </summary>
     public class PackratModCompat
     {
+        /// <summary>Packrat's compat list, and the round trip that opens each type.</summary>
+        public static readonly Dictionary<string, string> CoveredHere = new()
+        {
+            ["ContainersBundle.BlockEntityCBContainer"] = nameof(PackratModRoundTrips.ContainersBundle),
+            ["BetterCratesNamespace.BetterCrateBlockEntity"] = nameof(PackratModRoundTrips.BetterCrates),
+            ["storagecontroller.BlockEntityStorageController"] = nameof(PackratModRoundTrips.StorageControllerOpensWhatItIsLinkedToHoweverFar),
+            ["PrimitiveSurvival.ModSystem.BETreeHollowPlaced"] = nameof(PackratModRoundTrips.PrimitiveSurvival),
+            ["PrimitiveSurvival.ModSystem.BETreeHollowGrown"] = nameof(PackratModRoundTrips.PrimitiveSurvival),
+            ["EternalSChests.BlockEntityEternalLargeCabinet"] = nameof(PackratModRoundTrips.EternalSeraph),
+        };
+
         [VsTest]
         public async Task PrimitiveSurvivalTreeHollowsAreDiscovered()
         {
-            if (!Loaded("primitivesurvival")) return;
+            Require("primitivesurvival");
 
             // Placed and grown hollows are different base classes - one extends
             // BlockEntityOpenableContainer, the other BlockEntityDisplayCase - which is
@@ -49,7 +54,7 @@ namespace Packrat.Tests
         [VsTest]
         public async Task StorageControllerIsDiscovered()
         {
-            if (!Loaded("storagecontroller")) return;
+            Require("storagecontroller");
 
             AssertDiscovered("storagecontroller.BlockEntityStorageController");
             await Task.CompletedTask;
@@ -61,7 +66,7 @@ namespace Packrat.Tests
             // Packrat reads the controller's linked containers through a property found
             // by name, and returns null - quietly ignoring every linked container - if
             // it is not there.
-            if (!Loaded("storagecontroller")) return;
+            Require("storagecontroller");
 
             var type = AccessTools.TypeByName("storagecontroller.BlockEntityStorageController");
             Assert.NotNull(type, "the storage controller type resolves");
@@ -74,43 +79,61 @@ namespace Packrat.Tests
         }
 
         [VsTest]
+        public async Task EternalSeraphsLargeCabinetIsDiscoveredAndItsSafeIsNot()
+        {
+            Require("eternalschests");
+
+            AssertDiscovered("EternalSChests.BlockEntityEternalLargeCabinet");
+            AssertExcluded("EternalSChests.BlockEntityEternalSafe");
+            await Task.CompletedTask;
+        }
+
+        [VsTest]
+        public async Task AdvancedChestsVoidChestIsExcluded()
+        {
+            Require("advancedchestsforked");
+
+            AssertExcluded("AdvancedChests.BlockEntityVoidContainer");
+            await Task.CompletedTask;
+        }
+
+        [VsTest]
+        public async Task AModTheLastWorldLackedIsPickedUp()
+        {
+            // The registries are static and outlive a world, and the next one can have more
+            // mods. Forgetting a type stands in for a first world that did not have it.
+            Require("primitivesurvival");
+            const string name = "PrimitiveSurvival.ModSystem.BETreeHollowPlaced";
+
+            var registry = (HashSet<Type>)AccessTools.Field(typeof(PackratModSystem), "_storageContainerTypes").GetValue(null);
+            registry.Remove(AccessTools.TypeByName(name));
+            AccessTools.Method(typeof(PackratModSystem), "InitializeContainerTypeRegistry")
+                .Invoke(Sapi.ModLoader.GetModSystem<PackratModSystem>(), null);
+
+            AssertDiscovered(name);
+            await Task.CompletedTask;
+        }
+
+        [VsTest]
         public async Task EveryNameInTheCompatListIsCheckedByThisSuite()
         {
-            // Guards the guard: if someone adds a seventh mod container type to
-            // _modContainerTypes, this fails until a test covers it, rather than the
-            // new entry going unverified for ever.
-            var covered = new HashSet<string>
-            {
-                "SortableStorage.ModSystem.BESortableOpenableContainer",
-                "ContainersBundle.BlockEntityCBContainer",
-                "BetterCratesNamespace.BetterCrateBlockEntity",
-                "storagecontroller.BlockEntityStorageController",
-                "PrimitiveSurvival.ModSystem.BETreeHollowPlaced",
-                "PrimitiveSurvival.ModSystem.BETreeHollowGrown",
-            };
-
+            // Guards the guard: a new entry in _modContainerTypes fails this until it is
+            // listed in CoveredHere. Listing it there means naming a round trip that exists,
+            // and that round trip fails unless it opened a container of the type.
             var declared = DeclaredCompatTypeNames();
             Log($"declared: {declared.Count} — {string.Join(", ", declared.Select(Short))}");
 
-            foreach (var name in declared)
-            {
-                Assert.True(covered.Contains(name),
-                    $"{name} is named in this suite (add a case for it)");
-            }
-            Assert.Equal(covered.Count, declared.Count, "compat entries known to this suite");
+            Assert.Equal(string.Join("\n", CoveredHere.Keys.OrderBy(n => n)), string.Join("\n", declared.OrderBy(n => n)),
+                "compat entries known to this suite");
 
             await Task.CompletedTask;
         }
 
         // ---------- helpers ----------
 
-        static bool Loaded(string modid)
+        static void Require(string modid)
         {
-            if (Sapi.ModLoader.IsModEnabled(modid)) return true;
-
-            Log($"{modid} is not loaded — rerun with --mods ~/.cairn/packs/packratcompat/Mods. " +
-                "This test proved nothing.");
-            return false;
+            if (!Sapi.ModLoader.IsModEnabled(modid)) Skip($"{modid} is not loaded");
         }
 
         /// <summary>
@@ -128,6 +151,23 @@ namespace Packrat.Tests
 
             Assert.NotNull(registry, "Packrat's _storageContainerTypes registry");
             Assert.True(registry.Contains(type), $"{Short(typeName)} is in Packrat's scan registry");
+        }
+
+        /// <summary>
+        /// Assert the name resolves to something Packrat would otherwise open, and that it
+        /// refuses to - an exclusion for a type that was renamed protects nothing.
+        /// </summary>
+        static void AssertExcluded(string typeName)
+        {
+            var type = AccessTools.TypeByName(typeName);
+            Assert.NotNull(type, $"{typeName} resolves");
+            Assert.True(typeof(Vintagestory.GameContent.BlockEntityGenericTypedContainer).IsAssignableFrom(type),
+                $"{Short(typeName)} is still a generic typed container");
+
+            var be = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+            var isStorage = (bool)AccessTools.Method(typeof(PackratModSystem), "IsStorageContainer")
+                .Invoke(null, new[] { be });
+            Assert.False(isStorage, $"{Short(typeName)} stays out of the browser");
         }
 
         static List<string> DeclaredCompatTypeNames()
